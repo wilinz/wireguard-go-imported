@@ -87,7 +87,19 @@ func (t *TcpBind) handleConn(conn *net.TCPConn, endpoint Endpoint) {
 	go func() {
 		data := t.dataPool.Get().(*recvData)
 		defer t.dataPool.Put(data)
-		defer conn.Close()
+		// When the reader goroutine exits (peer closed the connection or a read
+		// error occurred) the connection must be evicted from tcpConnMap. Otherwise
+		// the next Send() reuses this already-closed connection and keeps failing with
+		// "use of closed network connection" forever, never redialing/reconnecting.
+		// Only evict if it is still the same connection, to avoid removing a fresh one
+		// that a concurrent reconnect may have stored under the same key.
+		defer func() {
+			key := endpoint.DstToString()
+			if cur, ok := t.tcpConnMap.Load(key); ok && cur == conn {
+				t.tcpConnMap.Delete(key)
+			}
+			conn.Close()
+		}()
 		for {
 			// read uint32 size header
 			_, err := io.ReadFull(conn, data.len[:])
@@ -196,16 +208,27 @@ func (t *TcpBind) Send(bufs [][]byte, endpoint Endpoint) error {
 	for _, buf := range bufs {
 		var l reqLen
 		l.FromLen(len(buf))
-		_, err := conn.Write(l[:])
-		if err != nil {
+		if _, err := conn.Write(l[:]); err != nil {
+			t.dropConn(endpoint, conn)
 			return err
 		}
-		_, err = conn.Write(buf)
-		if err != nil {
+		if _, err := conn.Write(buf); err != nil {
+			t.dropConn(endpoint, conn)
 			return err
 		}
 	}
 	return nil
+}
+
+// dropConn closes a failed connection and removes it from the cache so that the
+// next Send() redials and establishes a fresh connection. Only the exact
+// connection is removed, to avoid evicting one created by a concurrent reconnect.
+func (t *TcpBind) dropConn(endpoint Endpoint, conn *net.TCPConn) {
+	key := endpoint.DstToString()
+	if cur, ok := t.tcpConnMap.Load(key); ok && cur == conn {
+		t.tcpConnMap.Delete(key)
+	}
+	_ = conn.Close()
 }
 
 func (t *TcpBind) ParseEndpoint(s string) (Endpoint, error) {
